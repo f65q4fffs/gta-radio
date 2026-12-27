@@ -1,0 +1,17 @@
+{
+  "ui_hover": {
+    "sounds": ["gtaradio:ui_hover"]
+  },
+  "ui_select": {
+    "sounds": ["gtaradio:ui_select"]
+  },
+  "ui_open": {
+    "sounds": ["gtaradio:ui_open"]
+  },
+  "ui_close": {
+    "sounds": ["gtaradio:ui_close"]
+  },
+  "radio_static": {
+    "sounds": ["gtaradio:radio_static"]
+  }
+}
