@@ -1,0 +1,36 @@
+modLoader="javafml"
+loaderVersion="${loader_version_range}"
+license="${mod_license}"
+
+[[mods]]
+modId="${mod_id}"
+version="${mod_version}"
+displayName="${mod_name}"
+displayTest="IGNORE_ALL_VERSION"
+displayURL="https://github.com/f65q4fffs/gta-radio"
+logoFile="assets/gtaradio/icon.png"
+logoBlur=false
+credits="Open-source GTA radio streams powered by gtaradio.net"
+authors="${mod_authors}"
+description='''Bring the iconic GTA V radio wheel and GTA VI top carousel into Minecraft — with live streams from 8 GTA games, Custom Radio Studio, and optional multiplayer server sync.
+
+• Authentic GTA V wheel (Story & Online) & GTA VI top carousel with smooth TrueType fonts
+• Keep walking, sprinting, jumping & using items (right-click) while browsing stations
+• Custom Radio Studio ("My Radio"): mix GTA stations, Web URLs & local MP3/OGG/WAV via drag & drop
+• Interactive HUD editor (Always-On marquee, Stacked/Compact, fonts, scale & position)
+• Optional Server Mode (/gtaradioserver) — works seamlessly with vanilla clients & servers
+• Dual GTA & Minecraft UI styles, customizable sizes & 36 languages'''
+
+[[dependencies.${mod_id}]]
+    modId="neoforge"
+    type="required"
+    versionRange="${neo_version_range}"
+    ordering="NONE"
+    side="BOTH"
+
+[[dependencies.${mod_id}]]
+    modId="minecraft"
+    type="required"
+    versionRange="${minecraft_version_range}"
+    ordering="NONE"
+    side="BOTH"

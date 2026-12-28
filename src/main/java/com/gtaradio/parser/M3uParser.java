@@ -4,43 +4,63 @@ import com.gtaradio.model.RadioStation;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
+import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Parses unified M3U/M3U8 playlists grouped by group-title (e.g. "GTA V", "GTA IV", "GTA SA"...).
- * Supports remote tvg-logo URLs (.webp / .png) as well as local file paths.
+ * Hardened M3U/M3U8 parser grouped by group-title (e.g. "GTA V", "GTA VI", "GTA IV", "GTA SA"...).
+ * Handles UTF-8 BOM, Windows-1252 ANSI fallback, commas inside station names, duplicate IDs,
+ * non-ASCII slugs, and malformed Windows paths safely.
  */
 public final class M3uParser {
     private static final Pattern ATTR_PATTERN = Pattern.compile("([a-zA-Z0-9_-]+)=\"([^\"]*)\"");
     private static final int GTA_BLUE_ACCENT = 0xFF4E8DD8;
+    private static final Charset WINDOWS_1252 = Charset.forName("windows-1252");
+    private static final Set<String> RESERVED_IDS = Set.of("off", "self_radio");
 
     private M3uParser() {
     }
 
     public static Map<String, List<RadioStation>> parseGrouped(Path m3uFile, Path configDir) throws IOException {
-        List<String> lines = Files.readAllLines(m3uFile, StandardCharsets.UTF_8);
+        String content = readPlaylistText(m3uFile);
+        String[] lines = content.split("\\r?\\n");
         Map<String, List<RadioStation>> grouped = new LinkedHashMap<>();
+        Map<String, Set<String>> usedIdsByGroup = new HashMap<>();
 
         String pendingName = null;
         Map<String, String> pendingAttrs = new LinkedHashMap<>();
 
-        for (String rawLine : lines) {
-            String line = rawLine.trim();
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            if (line.length() > 0 && line.charAt(0) == '\uFEFF') {
+                line = line.substring(1);
+            }
+            line = line.trim();
             if (line.isEmpty() || line.startsWith("#EXTM3U")) {
                 continue;
             }
             if (line.startsWith("#EXTINF:")) {
                 pendingAttrs.clear();
-                int commaIdx = line.lastIndexOf(',');
+                int commaIdx = findFirstUnquotedComma(line);
                 String headerPart = commaIdx >= 0 ? line.substring(0, commaIdx) : line;
                 pendingName = commaIdx >= 0 ? line.substring(commaIdx + 1).trim() : "Station";
                 Matcher matcher = ATTR_PATTERN.matcher(headerPart);
@@ -54,13 +74,18 @@ public final class M3uParser {
             }
 
             String name = pendingName != null && !pendingName.isBlank() ? pendingName : deriveNameFromUrl(line);
-            String group = pendingAttrs.getOrDefault("group-title", "GTA V");
-            String id = pendingAttrs.getOrDefault("tvg-id", slugify(name));
+            String group = pendingAttrs.getOrDefault("group-title", "GTA V").trim();
+            if (group.isEmpty()) {
+                group = "GTA V";
+            }
+            String rawId = pendingAttrs.getOrDefault("tvg-id", "");
+            String baseId = rawId.isBlank() ? slugify(name) : slugify(rawId);
+            String uniqueId = ensureUniqueId(usedIdsByGroup.computeIfAbsent(group, k -> new HashSet<>()), baseId);
             String logo = resolveLogoSource(pendingAttrs.get("tvg-logo"), configDir);
             String shortLabel = deriveShortLabel(name);
 
             RadioStation station = new RadioStation(
-                    id,
+                    uniqueId,
                     name,
                     shortLabel,
                     group,
@@ -78,44 +103,122 @@ public final class M3uParser {
         return grouped;
     }
 
+    private static String readPlaylistText(Path m3uFile) throws IOException {
+        byte[] bytes = Files.readAllBytes(m3uFile);
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            return new String(bytes, WINDOWS_1252);
+        }
+    }
+
+    private static int findFirstUnquotedComma(String line) {
+        boolean inQuotes = false;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (c == '"') {
+                inQuotes = !inQuotes;
+            } else if (c == ',' && !inQuotes) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static String ensureUniqueId(Set<String> used, String baseId) {
+        String candidate = baseId;
+        if (RESERVED_IDS.contains(candidate)) {
+            candidate = candidate + "_stream";
+        }
+        if (used.add(candidate)) {
+            return candidate;
+        }
+        int suffix = 2;
+        while (!used.add(candidate + "_" + suffix)) {
+            suffix++;
+        }
+        return candidate + "_" + suffix;
+    }
+
     @Nullable
     private static String resolveLogoSource(@Nullable String rawLogo, Path configDir) {
         if (rawLogo == null || rawLogo.isBlank()) {
             return null;
         }
-        if (rawLogo.startsWith("http://") || rawLogo.startsWith("https://")) {
-            return rawLogo;
+        String trimmed = rawLogo.trim();
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            return trimmed;
         }
-        Path candidate = configDir.resolve(rawLogo);
-        if (Files.isRegularFile(candidate)) {
-            return candidate.toAbsolutePath().toString();
+        if (lower.startsWith("file://")) {
+            try {
+                Path p = Path.of(URI.create(trimmed));
+                return Files.isRegularFile(p) ? p.toAbsolutePath().toString() : null;
+            } catch (IllegalArgumentException ignored) {
+                return null;
+            }
         }
-        return rawLogo;
+        try {
+            Path candidate = configDir.resolve(trimmed);
+            return Files.isRegularFile(candidate) ? candidate.toAbsolutePath().toString() : null;
+        } catch (InvalidPathException ignored) {
+            return null;
+        }
     }
 
     private static String deriveShortLabel(String name) {
-        String[] words = name.replaceAll("[^a-zA-Z0-9 ]", "").trim().split("\\s+");
+        String cleaned = name.replaceAll("[\\-_/]+", " ").replaceAll("[^\\p{L}\\p{N} ]", "").trim();
+        String[] words = cleaned.isEmpty() ? new String[0] : cleaned.split("\\s+");
         if (words.length >= 2) {
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < Math.min(4, words.length); i++) {
                 if (!words[i].isEmpty()) {
-                    sb.append(Character.toUpperCase(words[i].charAt(0)));
+                    sb.appendCodePoint(Character.toUpperCase(words[i].codePointAt(0)));
                 }
             }
-            return sb.toString();
+            if (sb.length() > 0) {
+                return sb.toString();
+            }
         }
-        return name.length() <= 4 ? name.toUpperCase(Locale.ROOT) : name.substring(0, 4).toUpperCase(Locale.ROOT);
+        String upper = name.toUpperCase(Locale.ROOT);
+        int cpCount = upper.codePointCount(0, upper.length());
+        if (cpCount <= 4) {
+            return upper;
+        }
+        return upper.substring(0, upper.offsetByCodePoints(0, 4));
     }
 
     private static String deriveNameFromUrl(String url) {
-        int slash = url.lastIndexOf('/');
-        String tail = slash >= 0 && slash + 1 < url.length() ? url.substring(slash + 1) : url;
-        return tail.replaceAll("\\.(mp3|m3u8|ogg|aac)$", "");
+        String clean = url;
+        int q = clean.indexOf('?');
+        if (q >= 0) clean = clean.substring(0, q);
+        int h = clean.indexOf('#');
+        if (h >= 0) clean = clean.substring(0, h);
+        int slash = clean.lastIndexOf('/');
+        String tail = slash >= 0 && slash + 1 < clean.length() ? clean.substring(slash + 1) : clean;
+        try {
+            tail = URLDecoder.decode(tail, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException ignored) {
+        }
+        return tail.replaceAll("(?i)\\.(mp3|m3u8|m3u|ogg|wav|aac)$", "");
     }
 
     public static String slugify(String input) {
-        return input.toLowerCase(Locale.ROOT)
+        if (input == null || input.isBlank()) {
+            return "station";
+        }
+        String normalized = Normalizer.normalize(input, Normalizer.Form.NFD)
+                .replaceAll("\\p{M}+", "")
+                .toLowerCase(Locale.ROOT)
                 .replaceAll("[^a-z0-9]+", "_")
                 .replaceAll("^_+|_+$", "");
+        if (normalized.isEmpty()) {
+            return "station_" + Integer.toHexString(input.hashCode());
+        }
+        return normalized;
     }
 }

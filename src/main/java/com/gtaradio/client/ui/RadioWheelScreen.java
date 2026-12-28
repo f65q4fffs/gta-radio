@@ -1,25 +1,19 @@
 package com.gtaradio.client.ui;
 
 import com.gtaradio.audio.RadioAudioEngine;
+import com.gtaradio.client.GtaRadioClient;
 import com.gtaradio.client.KeyBindings;
+import com.gtaradio.client.MovementInputHelper;
 import com.gtaradio.client.RadioConfig;
 import com.gtaradio.client.audio.RadioSoundManager;
 import com.gtaradio.core.RadioManager;
 import com.gtaradio.model.GtaVStationOrder;
 import com.gtaradio.model.RadioStation;
-import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
-import com.mojang.blaze3d.vertex.BufferBuilder;
-import com.mojang.blaze3d.vertex.BufferUploader;
-import com.mojang.blaze3d.vertex.DefaultVertexFormat;
-import com.mojang.blaze3d.vertex.Tesselator;
-import com.mojang.blaze3d.vertex.VertexFormat;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.network.chat.Component;
-import org.joml.Matrix4f;
 import org.lwjgl.glfw.GLFW;
 
 import java.util.List;
@@ -27,8 +21,10 @@ import java.util.Locale;
 
 /**
  * GTA V radial radio wheel calibrated against the validated HTML/CSS design preview.
- * Supports both GTA style (translucent circular discs, 1:1 native 128px logo scaling, blue ring)
- * and Minecraft style (inventory grey beveled square slots, native font with drop shadow).
+ * - Supports both GTA style (translucent circular discs, 1:1 native 128px logo scaling, blue ring)
+ *   and Minecraft style (inventory grey beveled square slots, native font with drop shadow).
+ * - Movement keys stay synced while open; smooth opening ease-out and hover scale lerp.
+ * - Responsive across GUI scales 1..4 so 28 badges never overlap even at 854x480.
  */
 public class RadioWheelScreen extends Screen {
     private static final float TAU = (float) (Math.PI * 2.0);
@@ -37,13 +33,19 @@ public class RadioWheelScreen extends Screen {
     private static final int GTA_DARK_BORDER = 0xFF0A0D12;
 
     private final boolean openedByHold;
+    private final long openedAtMs = System.currentTimeMillis();
     private int hoveredIndex;
+    private float[] hoverAnim;
     private boolean confirmed = false;
 
     public RadioWheelScreen(boolean openedByHold) {
-        super(Component.literal("GTA Radio"));
+        super(Component.translatable("gtaradio.wheel.title"));
         this.openedByHold = openedByHold;
         this.hoveredIndex = Math.max(0, RadioManager.get().getActiveStationIndex());
+        this.hoverAnim = new float[Math.max(1, RadioManager.get().getStations().size())];
+        if (this.hoveredIndex < this.hoverAnim.length) {
+            this.hoverAnim[this.hoveredIndex] = 1.0f;
+        }
         RadioSoundManager.playOpen();
     }
 
@@ -55,19 +57,16 @@ public class RadioWheelScreen extends Screen {
     @Override
     public void tick() {
         super.tick();
-        if (openedByHold && !isWheelKeyHeld()) {
+        if (openedByHold && !KeyBindings.isPhysicallyDown(KeyBindings.OPEN_WHEEL)) {
             confirmAndClose();
         }
     }
 
-    private boolean isWheelKeyHeld() {
-        Minecraft mc = Minecraft.getInstance();
-        long window = mc.getWindow().getWindow();
-        InputConstants.Key key = KeyBindings.OPEN_WHEEL.getKey();
-        if (key.getType() == InputConstants.Type.MOUSE) {
-            return GLFW.glfwGetMouseButton(window, key.getValue()) == GLFW.GLFW_PRESS;
-        }
-        return InputConstants.isKeyDown(window, key.getValue());
+    @Override
+    public void removed() {
+        super.removed();
+        MovementInputHelper.onWheelClosed();
+        GtaRadioClient.suppressReopenUntilKeyRelease();
     }
 
     private void confirmAndClose() {
@@ -75,12 +74,35 @@ public class RadioWheelScreen extends Screen {
             return;
         }
         confirmed = true;
-        List<RadioStation> stations = RadioManager.get().getStations();
+        RadioManager mgr = RadioManager.get();
+        List<RadioStation> stations = mgr.getStations();
         if (!stations.isEmpty() && hoveredIndex >= 0 && hoveredIndex < stations.size()) {
-            int current = RadioManager.get().getActiveStationIndex();
-            if (hoveredIndex != current) {
+            RadioStation chosen = stations.get(hoveredIndex);
+            if (chosen.type() == RadioStation.StationType.SETTINGS) {
                 RadioSoundManager.playSelect();
-                RadioManager.get().selectStation(hoveredIndex);
+                Minecraft mc = this.minecraft;
+                this.onClose();
+                if (mc != null) {
+                    mc.setScreen(new GtaRadioConfigScreen(null));
+                }
+                return;
+            }
+            if (chosen.type() == RadioStation.StationType.GAME_SELECTOR) {
+                RadioSoundManager.playSelect();
+                Minecraft mc = this.minecraft;
+                this.onClose();
+                if (mc != null) {
+                    mc.setScreen(new GameSelectorScreen(null));
+                }
+                return;
+            }
+            int current = mgr.getActiveStationIndex();
+            boolean needsStart = !mgr.getAudioEngine().isPlayingOrConnecting()
+                    && chosen.type() != RadioStation.StationType.OFF
+                    && !chosen.isUtility();
+            if (hoveredIndex != current || needsStart) {
+                RadioSoundManager.playSelect();
+                mgr.selectStation(hoveredIndex);
             } else {
                 RadioSoundManager.playClose();
             }
@@ -115,11 +137,19 @@ public class RadioWheelScreen extends Screen {
             return true;
         }
         if (button == 1) {
-            RadioSoundManager.playClose();
-            this.onClose();
+            MovementInputHelper.onWheelRightClickPressed();
             return true;
         }
         return super.mouseClicked(mouseX, mouseY, button);
+    }
+
+    @Override
+    public boolean mouseReleased(double mouseX, double mouseY, int button) {
+        if (button == 1) {
+            MovementInputHelper.onWheelRightClickReleased();
+            return true;
+        }
+        return super.mouseReleased(mouseX, mouseY, button);
     }
 
     @Override
@@ -129,11 +159,13 @@ public class RadioWheelScreen extends Screen {
             this.onClose();
             return true;
         }
-        if (keyCode == GLFW.GLFW_KEY_EQUAL || keyCode == GLFW.GLFW_KEY_KP_ADD) {
+        if (keyCode == GLFW.GLFW_KEY_EQUAL || keyCode == GLFW.GLFW_KEY_KP_ADD
+                || KeyBindings.VOLUME_UP.matches(keyCode, scanCode)) {
             RadioManager.get().adjustVolume(0.05f);
             return true;
         }
-        if (keyCode == GLFW.GLFW_KEY_MINUS || keyCode == GLFW.GLFW_KEY_KP_SUBTRACT) {
+        if (keyCode == GLFW.GLFW_KEY_MINUS || keyCode == GLFW.GLFW_KEY_KP_SUBTRACT
+                || KeyBindings.VOLUME_DOWN.matches(keyCode, scanCode)) {
             RadioManager.get().adjustVolume(-0.05f);
             return true;
         }
@@ -149,7 +181,7 @@ public class RadioWheelScreen extends Screen {
         float cy = this.height / 2.0f;
         double dx = mouseX - cx;
         double dy = mouseY - cy;
-        if (Math.hypot(dx, dy) < 26.0) {
+        if (Math.hypot(dx, dy) < 22.0) {
             return;
         }
 
@@ -172,11 +204,18 @@ public class RadioWheelScreen extends Screen {
 
     @Override
     public void render(GuiGraphics gui, int mouseX, int mouseY, float partialTick) {
-        if (RadioConfig.getSettings().blurBackground) {
+        Minecraft mc = Minecraft.getInstance();
+        float openProgress = Math.min(1.0f, (System.currentTimeMillis() - openedAtMs) / 120.0f);
+        float ease = 1.0f - (float) Math.pow(1.0f - openProgress, 3.0);
+
+        boolean hasBlur = RadioConfig.getSettings().blurBackground && mc.options.getMenuBackgroundBlurriness() > 0;
+        if (hasBlur) {
             this.renderBlurredBackground(partialTick);
-            gui.fill(0, 0, this.width, this.height, 0x240A0C0F);
+            int dimA = Math.round(0x24 * ease);
+            gui.fill(0, 0, this.width, this.height, (dimA << 24) | 0x0A0C0F);
         } else {
-            gui.fill(0, 0, this.width, this.height, 0x550A0C0F);
+            int dimA = Math.round(0x55 * ease);
+            gui.fill(0, 0, this.width, this.height, (dimA << 24) | 0x0A0C0F);
         }
 
         List<RadioStation> stations = RadioManager.get().getStations();
@@ -186,33 +225,46 @@ public class RadioWheelScreen extends Screen {
             return;
         }
 
-        boolean mcStyle = RadioConfig.UI_STYLE_MINECRAFT.equalsIgnoreCase(RadioConfig.getSettings().uiStyle);
+        if (hoverAnim.length != stations.size()) {
+            hoverAnim = new float[stations.size()];
+        }
+        for (int i = 0; i < stations.size(); i++) {
+            float target = (i == hoveredIndex) ? 1.0f : 0.0f;
+            hoverAnim[i] += (target - hoverAnim[i]) * 0.28f;
+        }
+
+        boolean mcStyle = RadioConfig.UI_STYLE_MINECRAFT.equalsIgnoreCase(RadioManager.get().getEffectiveUiStyle());
         float cx = this.width / 2.0f;
         float cy = this.height / 2.0f;
         float minDim = Math.min(this.width, this.height);
         int count = stations.size();
 
-        float ringRadius;
+        // Responsive sizing across GUI scales 1..4 & user wheel scale setting
+        float userScale = Math.max(0.5f, Math.min(1.3f, RadioConfig.getSettings().gtavWheelScale));
+        float baseRing = Math.min(minDim * 0.45f, (mcStyle ? (minDim * 0.43f) : (minDim * 0.41f)) * userScale);
+        float chordSpacing = 2.0f * baseRing * (float) Math.sin(Math.PI / Math.max(4, count));
         float badgeRadius;
         if (mcStyle) {
-            ringRadius = minDim * 0.43f;
-            float spacing = 2.0f * ringRadius * (float) Math.sin(Math.PI / Math.max(4, count));
-            badgeRadius = Math.min(20.0f, spacing * 0.42f);
+            badgeRadius = Math.min(20.0f * Math.max(0.72f, userScale), chordSpacing * 0.42f);
         } else {
-            ringRadius = Math.min(minDim * 0.40f, count > 22 ? 156.0f : 142.0f);
-            badgeRadius = count > 22 ? Math.max(13.5f, ringRadius * 0.102f) : Math.max(15.5f, ringRadius * 0.128f);
+            float ideal = count > 22 ? (baseRing * 0.104f) : (baseRing * 0.128f);
+            badgeRadius = Math.max(7.5f, Math.min(ideal, chordSpacing * 0.44f));
         }
+
+        float ringRadius = baseRing * (0.86f + 0.14f * ease);
         float sector = TAU / count;
 
+        gui.flush();
         for (int i = 0; i < count; i++) {
             if (i == hoveredIndex) continue;
             float angle = SIX_OCLOCK + i * sector;
             float bx = cx + (float) Math.cos(angle) * ringRadius;
             float by = cy + (float) Math.sin(angle) * ringRadius;
+            float scale = 1.0f + hoverAnim[i] * (mcStyle ? 0.16f : 0.14f);
             if (mcStyle) {
-                drawMinecraftSlotBadge(gui, stations.get(i), bx, by, badgeRadius, false);
+                drawMinecraftSlotBadge(gui, stations.get(i), bx, by, badgeRadius * scale, false, ease);
             } else {
-                drawGtaStationBadge(gui, stations.get(i), bx, by, badgeRadius, false);
+                drawGtaStationBadge(gui, stations.get(i), bx, by, badgeRadius * scale, false, ease);
             }
         }
 
@@ -220,81 +272,97 @@ public class RadioWheelScreen extends Screen {
             float angle = SIX_OCLOCK + hoveredIndex * sector;
             float bx = cx + (float) Math.cos(angle) * ringRadius;
             float by = cy + (float) Math.sin(angle) * ringRadius;
+            float scale = 1.0f + hoverAnim[hoveredIndex] * (mcStyle ? 0.16f : 0.14f);
             if (mcStyle) {
-                drawMinecraftSlotBadge(gui, stations.get(hoveredIndex), bx, by, badgeRadius * 1.16f, true);
+                drawMinecraftSlotBadge(gui, stations.get(hoveredIndex), bx, by, badgeRadius * scale, true, ease);
             } else {
-                drawGtaStationBadge(gui, stations.get(hoveredIndex), bx, by, badgeRadius * 1.14f, true);
+                drawGtaStationBadge(gui, stations.get(hoveredIndex), bx, by, badgeRadius * scale, true, ease);
             }
         }
 
         RadioStation selected = stations.get(Math.max(0, Math.min(count - 1, hoveredIndex)));
-        drawCenterText(gui, cx, cy, selected, hoveredIndex == RadioManager.get().getActiveStationIndex(), mcStyle);
+        float maxTextW = Math.max(74.0f, (ringRadius - badgeRadius) * 1.62f);
+        drawCenterText(gui, cx, cy, selected, hoveredIndex == RadioManager.get().getActiveStationIndex(), mcStyle, maxTextW, userScale);
     }
 
-    private void drawGtaStationBadge(GuiGraphics gui, RadioStation st, float cx, float cy, float radius, boolean selected) {
+    private void drawGtaStationBadge(GuiGraphics gui, RadioStation st, float cx, float cy,
+                                     float radius, boolean selected, float alphaMul) {
         if (st.type() == RadioStation.StationType.OFF) {
-            drawRadioOffBadge(gui, cx, cy, radius, selected);
+            drawRadioOffBadge(gui, cx, cy, radius, selected, alphaMul);
             return;
         }
 
         if (selected) {
-            drawSelectionRing(gui, cx, cy, radius);
+            drawSelectionRing(gui, cx, cy, radius, alphaMul);
+        }
+
+        if (st.type() == RadioStation.StationType.SETTINGS || st.type() == RadioStation.StationType.GAME_SELECTOR) {
+            int bgColor = selected ? 0xE5101318 : 0x8F262A30;
+            VectorGuiUtils.drawFilledCircle(gui, cx, cy, radius, 32, scaleAlpha(bgColor, alphaMul));
+            int iconColor = scaleAlpha(selected ? 0xFFFFFFFF : 0xB8D2D6DC, alphaMul);
+            if (st.type() == RadioStation.StationType.SETTINGS) {
+                VectorGuiUtils.drawGearIcon(gui, cx, cy, radius * 0.62f, iconColor);
+            } else {
+                VectorGuiUtils.drawGameGridIcon(gui, cx, cy, radius * 0.62f, iconColor);
+            }
+            return;
         }
 
         boolean fullEdge = GtaVStationOrder.isFullEdgeLogo(st.id());
         if (fullEdge) {
             if (selected) {
-                drawFilledCircle(gui, cx, cy, radius, 32, 0xFF050608);
+                VectorGuiUtils.drawFilledCircle(gui, cx, cy, radius, 32, scaleAlpha(0xFF050608, alphaMul));
             }
         } else {
             int bgColor = selected ? 0xE5101318 : 0x8F262A30;
-            drawFilledCircle(gui, cx, cy, radius, 32, bgColor);
+            VectorGuiUtils.drawFilledCircle(gui, cx, cy, radius, 32, scaleAlpha(bgColor, alphaMul));
         }
 
-        // Never circle-crop in Java so transparent corner-to-corner logos are never clipped
-        RadioIconCache.CachedIcon icon = RadioIconCache.getOrRequest(st.logoSource(), false);
+        RadioIconCache.CachedIcon icon = RadioIconCache.getOrRequest(st.logoSource());
         if (icon != null) {
+            gui.flush();
             RenderSystem.enableBlend();
             RenderSystem.defaultBlendFunc();
-            if (selected) {
+            float iconAlpha = (selected ? 1.0f : 0.62f) * alphaMul;
+            RenderSystem.setShaderColor(selected ? 1.0f : 0.92f, selected ? 1.0f : 0.92f, selected ? 1.0f : 0.92f, iconAlpha);
+            try {
+                float diameter = radius * 2.0f;
+                float drawW;
+                float drawH;
+                if (fullEdge) {
+                    drawW = diameter;
+                    drawH = diameter;
+                } else if (icon.width() > 128 || icon.height() > 128) {
+                    float maxBox = radius * 1.80f;
+                    float scale = Math.min(maxBox / Math.max(1, icon.width()), maxBox / Math.max(1, icon.height()));
+                    drawW = icon.width() * scale;
+                    drawH = icon.height() * scale;
+                } else {
+                    // Exact 1:1 native GTA V 128x128 sprite ratio
+                    float scale = diameter / 128.0f;
+                    drawW = icon.width() * scale;
+                    drawH = icon.height() * scale;
+                }
+
+                GtaVStationOrder.Offset off = GtaVStationOrder.getOpticalOffset(st.id());
+                int x = Math.round(cx - drawW / 2.0f + off.dx() * diameter);
+                int y = Math.round(cy - drawH / 2.0f + off.dy() * diameter);
+                int iw = Math.max(1, Math.round(drawW));
+                int ih = Math.max(1, Math.round(drawH));
+                gui.blit(icon.location(), x, y, 0, 0, iw, ih, iw, ih);
+            } finally {
                 RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
-            } else {
-                RenderSystem.setShaderColor(0.94f, 0.94f, 0.94f, 0.78f);
+                RenderSystem.disableBlend();
             }
-
-            float diameter = radius * 2.0f;
-            float drawW;
-            float drawH;
-            if (fullEdge) {
-                drawW = diameter;
-                drawH = diameter;
-            } else if (icon.width() > 128 || icon.height() > 128) {
-                float maxBox = radius * 1.80f;
-                float scale = Math.min(maxBox / Math.max(1, icon.width()), maxBox / Math.max(1, icon.height()));
-                drawW = icon.width() * scale;
-                drawH = icon.height() * scale;
-            } else {
-                // Exact 1:1 native GTA V 128x128 sprite ratio
-                float scale = diameter / 128.0f;
-                drawW = icon.width() * scale;
-                drawH = icon.height() * scale;
-            }
-
-            GtaVStationOrder.Offset off = GtaVStationOrder.getOpticalOffset(st.id());
-            int x = Math.round(cx - drawW / 2.0f + off.dx() * diameter);
-            int y = Math.round(cy - drawH / 2.0f + off.dy() * diameter);
-            int iw = Math.max(1, Math.round(drawW));
-            int ih = Math.max(1, Math.round(drawH));
-            gui.blit(icon.location(), x, y, 0, 0, iw, ih, iw, ih);
-
-            RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
-            RenderSystem.disableBlend();
+        } else if (st.type() == RadioStation.StationType.SELF_RADIO) {
+            drawSelfRadioEmblem(gui, cx, cy, radius * 0.78f, selected, alphaMul);
         } else {
             drawMonogramFallback(gui, st, cx, cy, selected);
         }
     }
 
-    private void drawMinecraftSlotBadge(GuiGraphics gui, RadioStation st, float cx, float cy, float half, boolean selected) {
+    private void drawMinecraftSlotBadge(GuiGraphics gui, RadioStation st, float cx, float cy,
+                                        float half, boolean selected, float alphaMul) {
         int x1 = Math.round(cx - half);
         int y1 = Math.round(cy - half);
         int x2 = Math.round(cx + half);
@@ -302,32 +370,38 @@ public class RadioWheelScreen extends Screen {
         int size = x2 - x1;
 
         if (selected) {
-            // Outer black + crisp white frame + inner black outline
-            gui.fill(x1 - 3, y1 - 3, x2 + 3, y2 + 3, 0xFF000000);
-            gui.fill(x1 - 2, y1 - 2, x2 + 2, y2 + 2, 0xFFFFFFFF);
-            gui.fill(x1 - 1, y1 - 1, x2 + 1, y2 + 1, 0xFF000000);
-            // Inverted bevel: top/left white, bottom/right dark grey, fill #707070
-            gui.fill(x1, y1, x2, y2, 0xFF707070);
-            gui.fill(x1, y1, x2, y1 + 1, 0xFFFFFFFF);
-            gui.fill(x1, y1, x1 + 1, y2, 0xFFFFFFFF);
-            gui.fill(x1, y2 - 1, x2, y2, 0xFF373737);
-            gui.fill(x2 - 1, y1, x2, y2, 0xFF373737);
+            gui.fill(x1 - 3, y1 - 3, x2 + 3, y2 + 3, scaleAlpha(0xFF000000, alphaMul));
+            gui.fill(x1 - 2, y1 - 2, x2 + 2, y2 + 2, scaleAlpha(0xFFFFFFFF, alphaMul));
+            gui.fill(x1 - 1, y1 - 1, x2 + 1, y2 + 1, scaleAlpha(0xFF000000, alphaMul));
+            gui.fill(x1, y1, x2, y2, scaleAlpha(0xFF707070, alphaMul));
+            gui.fill(x1, y1, x2, y1 + 1, scaleAlpha(0xFFFFFFFF, alphaMul));
+            gui.fill(x1, y1, x1 + 1, y2, scaleAlpha(0xFFFFFFFF, alphaMul));
+            gui.fill(x1, y2 - 1, x2, y2, scaleAlpha(0xFF373737, alphaMul));
+            gui.fill(x2 - 1, y1, x2, y2, scaleAlpha(0xFF373737, alphaMul));
         } else {
-            // Classic Minecraft inventory slot: outer black, top/left #373737, bottom/right #FFFFFF, fill #8B8B8B
-            gui.fill(x1 - 1, y1 - 1, x2 + 1, y2 + 1, 0xF5000000);
-            gui.fill(x1, y1, x2, y2, 0xF58B8B8B);
-            gui.fill(x1, y1, x2, y1 + 1, 0xFF373737);
-            gui.fill(x1, y1, x1 + 1, y2, 0xFF373737);
-            gui.fill(x1, y2 - 1, x2, y2, 0xFFFFFFFF);
-            gui.fill(x2 - 1, y1, x2, y2, 0xFFFFFFFF);
+            gui.fill(x1 - 1, y1 - 1, x2 + 1, y2 + 1, scaleAlpha(0xF5000000, alphaMul));
+            gui.fill(x1, y1, x2, y2, scaleAlpha(0xF58B8B8B, alphaMul));
+            gui.fill(x1, y1, x2, y1 + 1, scaleAlpha(0xFF373737, alphaMul));
+            gui.fill(x1, y1, x1 + 1, y2, scaleAlpha(0xFF373737, alphaMul));
+            gui.fill(x1, y2 - 1, x2, y2, scaleAlpha(0xFFFFFFFF, alphaMul));
+            gui.fill(x2 - 1, y1, x2, y2, scaleAlpha(0xFFFFFFFF, alphaMul));
         }
 
         if (st.type() == RadioStation.StationType.OFF) {
-            drawRadioOffEmblem(gui, cx, cy, half * 0.78f, selected);
+            drawRadioOffEmblem(gui, cx, cy, half * 0.78f, selected, alphaMul);
+            return;
+        }
+        if (st.type() == RadioStation.StationType.SETTINGS || st.type() == RadioStation.StationType.GAME_SELECTOR) {
+            int iconColor = scaleAlpha(selected ? 0xFFFFFFFF : 0xB8D2D6DC, alphaMul);
+            if (st.type() == RadioStation.StationType.SETTINGS) {
+                VectorGuiUtils.drawGearIcon(gui, cx, cy, half * 0.62f, iconColor);
+            } else {
+                VectorGuiUtils.drawGameGridIcon(gui, cx, cy, half * 0.62f, iconColor);
+            }
             return;
         }
 
-        RadioIconCache.CachedIcon icon = RadioIconCache.getOrRequest(st.logoSource(), false);
+        RadioIconCache.CachedIcon icon = RadioIconCache.getOrRequest(st.logoSource());
         if (icon != null) {
             float maxBox = size * 0.80f;
             float scale = Math.min(maxBox / Math.max(1, icon.width()), maxBox / Math.max(1, icon.height()));
@@ -336,15 +410,29 @@ public class RadioWheelScreen extends Screen {
             int ix = Math.round(cx - iw / 2.0f);
             int iy = Math.round(cy - ih / 2.0f);
 
+            gui.flush();
             RenderSystem.enableBlend();
             RenderSystem.defaultBlendFunc();
-            RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, selected ? 1.0f : 0.94f);
-            gui.blit(icon.location(), ix, iy, 0, 0, iw, ih, iw, ih);
-            RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
-            RenderSystem.disableBlend();
+            RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, (selected ? 1.0f : 0.94f) * alphaMul);
+            try {
+                gui.blit(icon.location(), ix, iy, 0, 0, iw, ih, iw, ih);
+            } finally {
+                RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+                RenderSystem.disableBlend();
+            }
+        } else if (st.type() == RadioStation.StationType.SELF_RADIO) {
+            drawSelfRadioEmblem(gui, cx, cy, half * 0.70f, selected, alphaMul);
         } else {
             drawMonogramFallback(gui, st, cx, cy, selected);
         }
+    }
+
+    private void drawSelfRadioEmblem(GuiGraphics gui, float cx, float cy, float r, boolean selected, float alphaMul) {
+        int main = scaleAlpha(selected ? 0xFFFFFFFF : 0xCCD8E2EE, alphaMul);
+        int inner = scaleAlpha(selected ? 0xFF4E8DD8 : 0xFF6B8CB5, alphaMul);
+        VectorGuiUtils.drawRing(gui, cx, cy, r * 0.72f, r * 0.90f, 24, main);
+        VectorGuiUtils.drawRing(gui, cx, cy, r * 0.42f, r * 0.56f, 20, main);
+        VectorGuiUtils.drawFilledCircle(gui, cx, cy, r * 0.24f, 16, inner);
     }
 
     private void drawMonogramFallback(GuiGraphics gui, RadioStation st, float cx, float cy, boolean selected) {
@@ -359,78 +447,55 @@ public class RadioWheelScreen extends Screen {
         gui.pose().popPose();
     }
 
-    private void drawSelectionRing(GuiGraphics gui, float cx, float cy, float radius) {
-        drawFilledCircle(gui, cx, cy, radius + 3.8f, 36, GTA_DARK_BORDER);
-        drawFilledCircle(gui, cx, cy, radius + 3.0f, 36, GTA_BLUE_RING);
-        drawFilledCircle(gui, cx, cy, radius + 0.8f, 36, GTA_DARK_BORDER);
+    private void drawSelectionRing(GuiGraphics gui, float cx, float cy, float radius, float alphaMul) {
+        VectorGuiUtils.drawFilledCircle(gui, cx, cy, radius + 3.8f, 36, scaleAlpha(GTA_DARK_BORDER, alphaMul));
+        VectorGuiUtils.drawFilledCircle(gui, cx, cy, radius + 3.0f, 36, scaleAlpha(GTA_BLUE_RING, alphaMul));
+        VectorGuiUtils.drawFilledCircle(gui, cx, cy, radius + 0.8f, 36, scaleAlpha(GTA_DARK_BORDER, alphaMul));
     }
 
-    private void drawRadioOffBadge(GuiGraphics gui, float cx, float cy, float radius, boolean selected) {
+    private void drawRadioOffBadge(GuiGraphics gui, float cx, float cy, float radius, boolean selected, float alphaMul) {
         if (selected) {
-            drawSelectionRing(gui, cx, cy, radius);
+            drawSelectionRing(gui, cx, cy, radius, alphaMul);
         }
         int bgColor = selected ? 0xFF020304 : 0xA60E1014;
-        drawFilledCircle(gui, cx, cy, radius, 36, bgColor);
-        drawRadioOffEmblem(gui, cx, cy, radius, selected);
+        VectorGuiUtils.drawFilledCircle(gui, cx, cy, radius, 36, scaleAlpha(bgColor, alphaMul));
+        drawRadioOffEmblem(gui, cx, cy, radius, selected, alphaMul);
     }
 
-    private void drawRadioOffEmblem(GuiGraphics gui, float cx, float cy, float radius, boolean selected) {
-        int stroke = selected ? 0xFFFFFFFF : 0xB8D2D6DC;
-        drawRing(gui, cx, cy, radius * 0.78f, radius * 0.89f, 36, stroke);
+    private void drawRadioOffEmblem(GuiGraphics gui, float cx, float cy, float radius, boolean selected, float alphaMul) {
+        int stroke = scaleAlpha(selected ? 0xFFFFFFFF : 0xB8D2D6DC, alphaMul);
+        VectorGuiUtils.drawRing(gui, cx, cy, radius * 0.78f, radius * 0.89f, 36, stroke);
 
-        // Diagonal slash from top-left to bottom-right with culling disabled so it never disappears
         float rSlash = radius * 0.83f;
         float thick = Math.max(1.2f, radius * 0.095f);
         float c = (float) Math.cos(Math.PI / 4.0);
-        float nx = -c * thick * 0.5f;
-        float ny = c * thick * 0.5f;
-        float x1 = cx - rSlash * c;
-        float y1 = cy - rSlash * c;
-        float x2 = cx + rSlash * c;
-        float y2 = cy + rSlash * c;
-
-        float a = ((stroke >> 24) & 0xFF) / 255.0f;
-        float r = ((stroke >> 16) & 0xFF) / 255.0f;
-        float g = ((stroke >> 8) & 0xFF) / 255.0f;
-        float b = (stroke & 0xFF) / 255.0f;
-
-        Matrix4f mat = gui.pose().last().pose();
-        RenderSystem.enableBlend();
-        RenderSystem.defaultBlendFunc();
-        RenderSystem.disableCull();
-        RenderSystem.setShader(GameRenderer::getPositionColorShader);
-        BufferBuilder bb = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLE_STRIP, DefaultVertexFormat.POSITION_COLOR);
-        bb.addVertex(mat, x1 + nx, y1 + ny, 0).setColor(r, g, b, a);
-        bb.addVertex(mat, x1 - nx, y1 - ny, 0).setColor(r, g, b, a);
-        bb.addVertex(mat, x2 + nx, y2 + ny, 0).setColor(r, g, b, a);
-        bb.addVertex(mat, x2 - nx, y2 - ny, 0).setColor(r, g, b, a);
-        BufferUploader.drawWithShader(bb.buildOrThrow());
-        RenderSystem.enableCull();
-        RenderSystem.disableBlend();
+        VectorGuiUtils.drawThickLine(gui,
+                cx - rSlash * c, cy - rSlash * c,
+                cx + rSlash * c, cy + rSlash * c,
+                thick, stroke);
     }
 
-    private void drawCenterText(GuiGraphics gui, float cx, float cy, RadioStation selected, boolean isActive, boolean mcStyle) {
+    private void drawCenterText(GuiGraphics gui, float cx, float cy, RadioStation selected,
+                                boolean isActive, boolean mcStyle, float maxWidth, float userScale) {
         int icx = Math.round(cx);
         int icy = Math.round(cy);
+        float textMul = Math.max(0.70f, Math.min(1.15f, userScale));
 
+        String stationTitle = RadioHudOverlay.displayStationName(selected);
         String artistLine = "";
         String titleLine = "";
 
-        if (isActive && selected.type() != RadioStation.StationType.OFF) {
+        if (isActive && selected.type() != RadioStation.StationType.OFF && !selected.isUtility()) {
             RadioAudioEngine engine = RadioManager.get().getAudioEngine();
             if (engine.isMuted()) {
                 titleLine = Component.translatable("gtaradio.hud.muted").getString();
             } else if (!engine.getCurrentTitle().isBlank()) {
                 String raw = engine.getCurrentTitle().trim();
                 int sep = raw.indexOf(" - ");
-                int sepLen = 3;
-                if (sep < 0) {
-                    sep = raw.indexOf(" – ");
-                    sepLen = 3;
-                }
+                if (sep < 0) sep = raw.indexOf(" – ");
                 if (sep > 0) {
                     artistLine = raw.substring(0, sep).trim().toUpperCase(Locale.ROOT);
-                    titleLine = raw.substring(sep + sepLen).trim();
+                    titleLine = raw.substring(sep + 3).trim();
                 } else {
                     titleLine = raw;
                 }
@@ -446,45 +511,71 @@ public class RadioWheelScreen extends Screen {
         }
 
         boolean hasExtra = !artistLine.isEmpty() || !titleLine.isEmpty();
-        int line1Y = hasExtra ? (icy - 16) : (icy - 5);
+        int line1Y = hasExtra ? (icy - Math.round(16 * textMul)) : (icy - Math.round(5 * textMul));
 
         if (mcStyle) {
-            gui.drawCenteredString(this.font, selected.name(), icx, line1Y, 0xFFFFFFFF);
+            drawFittedCentered(gui, stationTitle, cx, line1Y, 1.0f * textMul, 1.0f * textMul, maxWidth, 0xFFFFFFFF, true);
             if (!artistLine.isEmpty()) {
-                gui.pose().pushPose();
-                gui.pose().translate(cx, line1Y + 13, 0);
-                gui.pose().scale(0.86f, 0.86f, 1.0f);
-                gui.drawCenteredString(this.font, artistLine, 0, 0, 0xFFE2E8F0);
-                gui.pose().popPose();
+                drawFittedCentered(gui, artistLine, cx, line1Y + Math.round(13 * textMul), 0.86f * textMul, 0.86f * textMul, maxWidth, 0xFFE2E8F0, true);
             }
             if (!titleLine.isEmpty()) {
-                int ty = !artistLine.isEmpty() ? line1Y + 24 : line1Y + 13;
-                gui.pose().pushPose();
-                gui.pose().translate(cx, ty, 0);
-                gui.pose().scale(0.86f, 0.86f, 1.0f);
-                gui.drawCenteredString(this.font, titleLine, 0, 0, 0xFFCBD5E1);
-                gui.pose().popPose();
+                int ty = !artistLine.isEmpty() ? line1Y + Math.round(24 * textMul) : line1Y + Math.round(13 * textMul);
+                drawFittedCentered(gui, titleLine, cx, ty, 0.86f * textMul, 0.86f * textMul, maxWidth, 0xFFCBD5E1, true);
             }
         } else {
-            // GTA V style: 3 clean condensed lines with crisp 4-way black outline
-            drawScaledOutlinedCentered(gui, selected.name(), cx, line1Y, 0.92f, 1.06f, 0xFFFFFFFF);
+            drawFittedCentered(gui, stationTitle, cx, line1Y, 1.08f * textMul, 1.08f * textMul, maxWidth, 0xFFFFFFFF, false);
             if (!artistLine.isEmpty()) {
-                drawScaledOutlinedCentered(gui, artistLine, cx, line1Y + 14, 0.80f, 0.94f, 0xFFFFFFFF);
+                drawFittedCentered(gui, artistLine, cx, line1Y + Math.round(14 * textMul), 0.86f * textMul, 0.86f * textMul, maxWidth, 0xFFFFFFFF, false);
             }
             if (!titleLine.isEmpty()) {
-                int ty = !artistLine.isEmpty() ? line1Y + 25 : line1Y + 14;
-                drawScaledOutlinedCentered(gui, titleLine, cx, ty, 0.80f, 0.94f, 0xFFFFFFFF);
+                int ty = !artistLine.isEmpty() ? line1Y + Math.round(25 * textMul) : line1Y + Math.round(14 * textMul);
+                drawFittedCentered(gui, titleLine, cx, ty, 0.86f * textMul, 0.86f * textMul, maxWidth, 0xFFEAF0F6, false);
             }
         }
     }
 
-    private void drawScaledOutlinedCentered(GuiGraphics gui, String text, float cx, float y,
-                                            float sx, float sy, int color) {
+    private void drawFittedCentered(GuiGraphics gui, String text, float cx, float y,
+                                    float sx, float sy, float maxWidth, int color, boolean mcStyle) {
+        Component comp = mcStyle ? Component.literal(text) : RadioFonts.styled(text, RadioFonts.GTA_SANS);
+        int rawW = this.font.width(comp);
+        if (rawW <= 0) {
+            return;
+        }
+        String display = text;
+        float fit = Math.min(1.0f, maxWidth / (rawW * sx));
+        if (fit < 0.72f) {
+            display = trimWithEllipsis(text, Math.round(maxWidth / (sx * 0.72f)), mcStyle);
+            comp = mcStyle ? Component.literal(display) : RadioFonts.styled(display, RadioFonts.GTA_SANS);
+            fit = 0.72f;
+        }
         gui.pose().pushPose();
         gui.pose().translate(cx, y, 0);
-        gui.pose().scale(sx, sy, 1.0f);
-        drawOutlinedCenteredString(gui, text, 0, 0, color);
+        gui.pose().scale(sx * fit, sy * fit, 1.0f);
+        if (mcStyle) {
+            gui.drawString(this.font, comp, -this.font.width(comp) / 2, 0, color, true);
+        } else {
+            RadioFonts.drawOutlinedSmooth(gui, this.font, comp, -this.font.width(comp) / 2.0f, 0.0f, color, 255);
+        }
         gui.pose().popPose();
+    }
+
+    private String trimWithEllipsis(String text, int maxPx, boolean mcStyle) {
+        Component full = mcStyle ? Component.literal(text) : RadioFonts.styled(text, RadioFonts.GTA_SANS);
+        if (this.font.width(full) <= maxPx) {
+            return text;
+        }
+        int ellW = this.font.width(mcStyle ? Component.literal("...") : RadioFonts.styled("...", RadioFonts.GTA_SANS));
+        int budget = Math.max(10, maxPx - ellW);
+        int end = text.length();
+        while (end > 1) {
+            String cand = text.substring(0, end);
+            Component cc = mcStyle ? Component.literal(cand) : RadioFonts.styled(cand, RadioFonts.GTA_SANS);
+            if (this.font.width(cc) <= budget) {
+                return cand + "...";
+            }
+            end--;
+        }
+        return text.substring(0, Math.min(1, text.length())) + "...";
     }
 
     private void drawOutlinedCenteredString(GuiGraphics gui, String text, int cx, int y, int color) {
@@ -497,32 +588,8 @@ public class RadioWheelScreen extends Screen {
         gui.drawString(this.font, text, x, y, color, false);
     }
 
-    private void drawFilledCircle(GuiGraphics gui, float cx, float cy, float radius, int segments, int argb) {
-        drawRing(gui, cx, cy, 0.0f, radius, segments, argb);
-    }
-
-    private void drawRing(GuiGraphics gui, float cx, float cy, float innerR, float outerR, int segments, int argb) {
-        float a = ((argb >> 24) & 0xFF) / 255.0f;
-        float r = ((argb >> 16) & 0xFF) / 255.0f;
-        float g = ((argb >> 8) & 0xFF) / 255.0f;
-        float b = (argb & 0xFF) / 255.0f;
-
-        Matrix4f mat = gui.pose().last().pose();
-        RenderSystem.enableBlend();
-        RenderSystem.defaultBlendFunc();
-        RenderSystem.disableCull();
-        RenderSystem.setShader(GameRenderer::getPositionColorShader);
-
-        BufferBuilder bb = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLE_STRIP, DefaultVertexFormat.POSITION_COLOR);
-        for (int i = 0; i <= segments; i++) {
-            float angle = TAU * i / segments;
-            float cos = (float) Math.cos(angle);
-            float sin = (float) Math.sin(angle);
-            bb.addVertex(mat, cx + cos * outerR, cy + sin * outerR, 0).setColor(r, g, b, a);
-            bb.addVertex(mat, cx + cos * innerR, cy + sin * innerR, 0).setColor(r, g, b, a);
-        }
-        BufferUploader.drawWithShader(bb.buildOrThrow());
-        RenderSystem.enableCull();
-        RenderSystem.disableBlend();
+    private static int scaleAlpha(int argb, float mul) {
+        int a = Math.max(0, Math.min(255, Math.round(((argb >> 24) & 0xFF) * mul)));
+        return (a << 24) | (argb & 0x00FFFFFF);
     }
 }

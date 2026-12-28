@@ -43,6 +43,7 @@ public final class GtaVStationOrder {
             "channel_x",
             "west_coast_talk_radio",
             "rebel_radio",
+            "soulwax_fm",
             "blaine_county_radio",
             "east_los_fm",
             "west_coast_classics"

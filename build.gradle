@@ -2,20 +2,27 @@ plugins {
     id 'java-library'
     id 'maven-publish'
     id 'net.neoforged.moddev' version '2.0.141'
+    id 'idea'
+    id 'com.modrinth.minotaur' version '2.9.0'
+    id 'net.darkhax.curseforgegradle' version '1.1.28'
 }
 
-version = mod_version
+tasks.named('wrapper', Wrapper).configure {
+    distributionType = Wrapper.DistributionType.BIN
+}
+
+def publishVersion = mod_version.toString().startsWith('neoforge-') ? mod_version.toString() : "neoforge-${mod_version}"
+version = publishVersion
 group = mod_group_id
 
 base {
-    archivesName = mod_id
+    archivesName = "GtaRadio-NeoForge-${minecraft_version}"
 }
 
 java.toolchain.languageVersion = JavaLanguageVersion.of(21)
 
 repositories {
     mavenCentral()
-    mavenLocal()
 }
 
 neoForge {
@@ -42,13 +49,19 @@ neoForge {
 
 dependencies {
     implementation 'javazoom:jlayer:1.0.1'
-    jarJar(group: 'javazoom', name: 'jlayer', version: '[1.0.1,)')
+    additionalRuntimeClasspath 'javazoom:jlayer:1.0.1'
+    jarJar(group: 'javazoom', name: 'jlayer', version: '[1.0.1,2.0.0)') {
+        version { prefer '1.0.1' }
+    }
 
     implementation 'org.sejda.imageio:webp-imageio:0.1.6'
-    jarJar(group: 'org.sejda.imageio', name: 'webp-imageio', version: '[0.1.6,)')
+    additionalRuntimeClasspath 'org.sejda.imageio:webp-imageio:0.1.6'
+    jarJar(group: 'org.sejda.imageio', name: 'webp-imageio', version: '[0.1.6,1.0.0)') {
+        version { prefer '0.1.6' }
+    }
 }
 
-tasks.withType(ProcessResources).configureEach {
+var generateModMetadata = tasks.register("generateModMetadata", ProcessResources) {
     var replaceProperties = [
             minecraft_version      : minecraft_version,
             minecraft_version_range: minecraft_version_range,
@@ -63,13 +76,71 @@ tasks.withType(ProcessResources).configureEach {
             mod_description        : mod_description
     ]
     inputs.properties replaceProperties
-
-    filesMatching(['META-INF/neoforge.mods.toml', 'pack.mcmeta']) {
-        expand replaceProperties
-    }
+    expand replaceProperties
+    from "src/main/templates"
+    into "build/generated/sources/modMetadata"
 }
+
+sourceSets.main.resources.srcDir generateModMetadata
+neoForge.ideSyncTask generateModMetadata
 
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
     options.release.set(21)
+}
+
+idea {
+    module {
+        downloadSources = true
+        downloadJavadoc = true
+    }
+}
+
+def releaseType = project.version.toString().contains('alpha')
+        ? 'alpha'
+        : (project.version.toString().contains('beta') ? 'beta' : 'release')
+
+def publishChangelogMd = rootProject.file('CHANGELOG.md')
+def publishChangelogHtml = rootProject.file('CHANGELOG_CURSEFORGE.html')
+
+def requireChangelog = { file, label ->
+    if (!file.exists()) {
+        throw new GradleException(label + ' is required before publishing. Update it with release notes for ' + project.version + '.')
+    }
+    return file.text
+}
+
+def modrinthChangelog = requireChangelog(publishChangelogMd, 'CHANGELOG.md')
+def curseforgeChangelog = requireChangelog(publishChangelogHtml, 'CHANGELOG_CURSEFORGE.html')
+
+modrinth {
+    token = System.getenv('MODRINTH_TOKEN')
+    projectId = project.modrinth_project_id
+    versionNumber = "${project.version}"
+    versionName = "${mod_name} ${project.version} (NeoForge ${minecraft_version})"
+    versionType = releaseType
+    uploadFile = jar
+    gameVersions = [minecraft_version]
+    loaders = ['neoforge']
+    changelog = modrinthChangelog
+    syncBodyFrom = rootProject.file('README.md').text
+}
+
+tasks.register('curseforge', net.darkhax.curseforgegradle.TaskPublishCurseForge) {
+    apiToken = System.getenv('CURSEFORGE_TOKEN')
+
+    doFirst {
+        if (!project.hasProperty('curseforge_project_id') || project.curseforge_project_id.toString().trim() in ['', '0']) {
+            throw new GradleException('Set a valid numeric curseforge_project_id in gradle.properties before publishing to CurseForge.')
+        }
+    }
+
+    def mainFile = upload(project.curseforge_project_id, jar)
+    mainFile.changelog = curseforgeChangelog
+    mainFile.changelogType = 'html'
+    mainFile.releaseType = releaseType
+    mainFile.displayName = "${mod_name} ${project.version} (NeoForge ${minecraft_version})"
+    mainFile.addGameVersion(minecraft_version)
+    mainFile.addModLoader('NeoForge')
+    mainFile.addEnvironment('Client', 'Server')
 }
