@@ -23,6 +23,10 @@
 | --- | --- | --- | --- | --- |
 | **1.21.1** | NeoForge | Stable | `neoforge-1.0.0` | `main` |
 
+Download **GTA Radio**:
+* Modrinth: [https://modrinth.com/mod/gtaradio](https://modrinth.com/mod/gtaradio)
+* CurseForge: [https://www.curseforge.com/minecraft/mc-mods/gta-radio](https://www.curseforge.com/minecraft/mc-mods/gta-radio)
+
 ### Screenshots
 
 | GTA VI Top Carousel | GTA V Radial Wheel |
@@ -126,6 +130,10 @@ Local files in `config/gtaradio/`: `gtaradio.m3u`, `settings.json` (atomic write
 | Minecraft | Loader | Statut | Dernière | Branche |
 | --- | --- | --- | --- | --- |
 | **1.21.1** | NeoForge | Stable | `neoforge-1.0.0` | `main` |
+
+Télécharger **GTA Radio** :
+* Modrinth : [https://modrinth.com/mod/gtaradio](https://modrinth.com/mod/gtaradio)
+* CurseForge : [https://www.curseforge.com/minecraft/mc-mods/gta-radio](https://www.curseforge.com/minecraft/mc-mods/gta-radio)
 
 ### Captures d'écran
 
